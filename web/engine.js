@@ -188,7 +188,7 @@
       if (s && s.ready && s.ws.readyState === 1) {
         if (this.buffer.length) this._flush(s);
         s.ws.send(JSON.stringify({ realtimeInput: { audio: { data: b64, mimeType: 'audio/pcm;rate=16000' } } }));
-      } else if (this.running) {
+      } else if (this.running && !this.noBuffer) {
         this.buffer.push({ b64, t: Date.now() });
         if (this.buffer.length > MAX_BUFFER_CHUNKS) {
           const d = this.buffer.shift();

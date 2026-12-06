@@ -1,13 +1,13 @@
 // Ezhuthu UI: live Malayalam transcript, split screen, sessions, save to .docx / .txt.
 (function () {
   'use strict';
-  const VERSION = '1.3.0';
+  const VERSION = '2.0.0';
   const $ = (id) => document.getElementById(id);
   const LS = {
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
   };
-  const K = { key: 'ez_key', manglish: 'ez_manglish', times: 'ez_times', fs: 'ez_fs', vocab: 'ez_vocab', sessions: 'ez_sessions', current: 'ez_current' };
+  const K = { key: 'ez_key', manglish: 'ez_manglish', times: 'ez_times', fs: 'ez_fs', vocab: 'ez_vocab', mode: 'ez_mode', sessions: 'ez_sessions', current: 'ez_current' };
 
   const historyEl = $('history'), liveEl = $('live'), statusEl = $('status'), jumpBtn = $('jump');
   const startBtn = $('startBtn');
@@ -16,6 +16,7 @@
   const settings = {
     key: LS.get(K.key, ''),
     manglish: LS.get(K.manglish, '0') === '1',
+    mode: LS.get(K.mode, 'auto'), // auto | online | offline
     times: LS.get(K.times, '1') === '1',
     fs: Number(LS.get(K.fs, '30')) || 30,
     vocab: LS.get(K.vocab, ''),
@@ -151,6 +152,26 @@
 
   // ---------- start / pause ----------
   let mic = null, lt = null, listening = false, watchdog = null, restarting = false;
+  let off = null, offActive = false, googleDownSince = 0, googleUpSince = 0;
+  const offCovered = []; // time ranges the offline engine transcribed while Google was down
+  if (settings.mode !== 'online') EzOffline.load(); // warm up so it is instant when needed
+
+  function startOffline(reason) {
+    if (offActive || !EzOffline.available()) return false;
+    offActive = true;
+    off = new EzOffline.OfflineTranscriber({ onInterim, onFinal, onTurnEnd: commit, onStatus: (k, m) => setStatus(k, reason ? m + ' – ' + reason : m) });
+    off.start();
+    offCovered.push({ t0: Date.now(), t1: Infinity });
+    if (lt) lt.noBuffer = true;
+    return true;
+  }
+  function stopOffline() {
+    if (!offActive) return;
+    offActive = false;
+    if (off) { off.stop(); off = null; }
+    const c = offCovered[offCovered.length - 1]; if (c && c.t1 === Infinity) c.t1 = Date.now();
+    if (lt) lt.noBuffer = false;
+  }
   const audio = new Ezhuthu.TempAudio();
   audio.clear(); // nothing is kept between app launches
 
@@ -161,6 +182,12 @@
     t0 = Math.max(t0 - 1000, t1 - 90000); // a little lead-in; at most 90 s per piece
     t1 = t1 + 500;
     await new Promise((r) => setTimeout(r, 1200)); // let the end of the piece arrive
+    for (const c of offCovered) {               // trim parts the offline engine already wrote
+      if (c.t0 <= t0 && c.t1 >= t1) return;
+      if (c.t0 <= t0 && c.t1 > t0) t0 = c.t1;
+      if (c.t0 < t1 && c.t1 >= t1) t1 = c.t0;
+    }
+    if (t1 - t0 < 800) return;
     if (!(await audio.hasSpeech(t0, t1))) return;
     const last = gapQueue[gapQueue.length - 1];
     if (last && t0 <= last.t1) { last.t1 = Math.max(last.t1, t1); return; }
@@ -172,6 +199,19 @@
     recovering = true;
     const g = gapQueue[0];
     if (!g.wav) g.wav = await audio.wav(g.t0, g.t1);
+    if (g.wav && !g.offlineTried && settings.mode !== 'online' && EzOffline.available()) {
+      g.offlineTried = true;
+      try {
+        const text = (await EzOffline.transcribeWav(g.wav)).trim();
+        gapQueue.shift();
+        if (text && g.sid === session.id) insertRecovered(g.t0 + 1000, text);
+        recovering = false;
+        if (gapQueue.length) setTimeout(runRecovery, 300);
+        maybeDelete();
+        return;
+      } catch (e) { /* fall through to Google */ }
+    }
+    if (settings.mode === 'offline' || !settings.key) { gapQueue.shift(); recovering = false; maybeDelete(); return; }
     try {
       const vocab = settings.vocab.split(/\n|,/).map((s) => s.trim()).filter(Boolean);
       const text = g.wav ? await Ezhuthu.recoverText(settings.key.trim(), g.wav, {
@@ -216,6 +256,7 @@
     const m = new Ezhuthu.Mic((b64, pcm, level, t) => {
       audio.push(pcm, level, t);
       if (lt) lt.sendAudio(b64);
+      if (off && offActive) off.push(pcm, level, t);
       if (levelEl && (n++ & 1) === 0) levelEl.style.width = Math.min(100, Math.round(m.level * 600)) + '%';
     });
     m.onTrouble = () => { if (listening) restartMic('mic interrupted'); };
@@ -242,6 +283,14 @@
     if (!listening) return;
     if (mic && levelEl) levelEl.style.width = Math.min(100, Math.round(mic.level * 600)) + '%';
     if (mic && !restarting && !mic.healthy()) { restartMic('mic silent'); return; }
+    if (settings.mode === 'auto' && EzOffline.available()) {
+      const now = Date.now();
+      const up = lt && lt.connected;
+      if (up) { googleDownSince = 0; if (!googleUpSince) googleUpSince = now; }
+      else { googleUpSince = 0; if (!googleDownSince) googleDownSince = now; }
+      if (!offActive && (!lt || now - googleDownSince > 5000) && !up) startOffline('no internet / Google limit');
+      if (offActive && up && now - googleUpSince > 3000) { stopOffline(); setStatus('live', 'Listening'); }
+    }
     if (lt && mic && lt.connected) {
       const now = Date.now();
       const talkingRecently = now - mic.lastSpeechAt < 4000;
@@ -257,21 +306,30 @@
   });
 
   async function start() {
-    if (!settings.key) { toast('Paste your Google key in ☰ Settings first'); openSheet('menuSheet'); return; }
+    const canOffline = EzOffline.available();
+    if (settings.mode === 'offline' && !canOffline) { toast('The offline engine is not in this build'); return; }
+    if (settings.mode !== 'offline' && !settings.key && !canOffline) { toast('Paste your Google key in ☰ Settings first'); openSheet('menuSheet'); return; }
     listening = true;
+    googleDownSince = googleUpSince = 0;
     startBtn.textContent = 'PAUSE';
     if (!session.lines.length) session.started = Date.now();
     const vocab = settings.vocab.split(/\n|,/).map((s) => s.trim()).filter(Boolean);
-    lt = new Ezhuthu.LiveTranscriber({
+    const useGoogle = settings.mode !== 'offline' && !!settings.key;
+    if (!useGoogle) startOffline(settings.mode === 'offline' ? '' : 'no Google key');
+    if (useGoogle) lt = new Ezhuthu.LiveTranscriber({
       key: settings.key.trim(),
       languageCodes: settings.manglish ? ['ml-IN', 'en-IN'] : ['ml-IN'],
       vocab,
       onInterim, onFinal, onTurnEnd: commit, onGap,
       onLost: () => { interim = ''; commit(); renderLive(); },
-      onStatus: setStatus,
-      onFatal: () => { if (listening) pause(true); },
+      onStatus: (k, m) => { if (offActive && k !== 'live') return; setStatus(k, m); },
+      onFatal: () => {
+        if (!listening) return;
+        if (settings.mode === 'auto' && EzOffline.available()) { const l = lt; lt = null; l.stop(); startOffline('Google unavailable'); }
+        else pause(true);
+      },
     });
-    lt.start();
+    if (lt) lt.start();
     mic = makeMic();
     clearInterval(watchdog);
     watchdog = setInterval(tick, 2000);
@@ -291,6 +349,7 @@
     startBtn.textContent = 'START';
     if (mic) { mic.stop(); mic = null; }
     if (lt) { const l = lt; lt = null; l.stop(); }
+    stopOffline();
     setTimeout(commit, 2600); // let the last words arrive
     maybeDelete();
     if (!keepStatus) setStatus('', 'Paused');
@@ -430,6 +489,9 @@
   function fillSettings() {
     $('apiKey').value = settings.key;
     $('manglish').checked = settings.manglish;
+    $('mode').value = settings.mode;
+    $('offState').textContent = !EzOffline.available() ? 'Offline engine: not available in this build.'
+      : 'Offline engine: ' + ({ none: 'not loaded yet', loading: 'loading…', ready: 'ready', failed: 'failed to load' })[EzOffline.state] + '.';
     $('times').checked = settings.times;
     $('fs').value = settings.fs; $('fsVal').textContent = settings.fs + 'px';
     $('vocab').value = settings.vocab;
@@ -439,6 +501,8 @@
   $('saveSettings').onclick = () => {
     settings.key = $('apiKey').value.trim();
     settings.manglish = $('manglish').checked;
+    settings.mode = $('mode').value; LS.set(K.mode, settings.mode);
+    if (settings.mode !== 'online') EzOffline.load();
     settings.times = $('times').checked;
     settings.fs = Number($('fs').value) || 30;
     settings.vocab = $('vocab').value;
@@ -454,5 +518,5 @@
   if (!settings.key) setStatus('', 'Add key in ☰');
 
   // test hooks
-  window.__ez = { audio, gapQueue, get mic() { return mic; }, get lt() { return lt; }, tick, onInterim, onFinal, commit, get session() { return session; }, buildTxt, saveSession, settings };
+  window.__ez = { get off() { return off; }, get offActive() { return offActive; }, offCovered, audio, gapQueue, get mic() { return mic; }, get lt() { return lt; }, tick, onInterim, onFinal, commit, get session() { return session; }, buildTxt, saveSession, settings };
 })();

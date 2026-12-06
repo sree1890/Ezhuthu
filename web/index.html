@@ -98,6 +98,15 @@
   <input type="password" id="apiKey" placeholder="Paste your key (AQ.… or AIza…)" autocomplete="off">
   <div class="hint">The same free key as WhatchuSayin. It stays on this phone.</div>
 
+  <label>Engine</label>
+  <select id="mode" style="width:100%;background:#000;color:var(--g);border:1px solid var(--gd);border-radius:8px;padding:10px;font-size:15px">
+    <option value="auto">Auto switch (recommended)</option>
+    <option value="online">Online – Google only</option>
+    <option value="offline">Offline – phone only</option>
+  </select>
+  <div class="hint">Auto: Google normally; the phone's own engine takes over when there's no internet or the free limit is reached, and fills any missed bits.<br>Offline: nothing leaves the phone, no key or limits needed.</div>
+  <div class="hint" id="offState"></div>
+
   <div class="row"><input type="checkbox" id="manglish"><span>Write English words in English letters</span></div>
   <div class="hint">Off (default): everything is written in Malayalam script only, including English words people mix in.</div>
 
@@ -118,6 +127,7 @@
 
 <script src="docx.js"></script>
 <script src="engine.js"></script>
+<script src="offline.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

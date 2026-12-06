@@ -1,6 +1,7 @@
 name: Build Ezhuthu APK
 on:
   push:
+    paths-ignore: ['tools/**', '.github/workflows/verify-offline.yml', 'README.md']
   workflow_dispatch:
 
 permissions:
@@ -13,32 +14,52 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
-      - name: Build with the official Android SDK tools (no Gradle)
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.11.1' }
+
+      - name: Cache offline Malayalam model
+        id: model
+        uses: actions/cache@v4
+        with:
+          path: model-ml
+          key: indicconformer-ml-int8-4e16afa2
+
+      - name: Fetch offline Malayalam model (AI4Bharat IndicConformer, MIT; packaged in the Uktam repo)
+        if: steps.model.outputs.cache-hit != 'true'
         run: |
           set -e
-          BT=$ANDROID_HOME/build-tools/34.0.0
-          JAR=$ANDROID_HOME/platforms/android-34/android.jar
-          [ -d "$BT" ] || yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "build-tools;34.0.0" "platforms;android-34"
-          cd android
-          mkdir -p build/res build/gen build/classes build/assets/web
-          cp ../web/index.html ../web/*.js build/assets/web/
-          $BT/aapt2 compile --dir res -o build/res/res.zip
-          $BT/aapt2 link -o build/unsigned.apk -I $JAR --manifest AndroidManifest.xml \
-            -A build/assets --java build/gen --min-sdk-version 26 --target-sdk-version 34 build/res/res.zip
-          javac -source 8 -target 8 -bootclasspath $JAR -classpath $JAR -d build/classes $(find src build/gen -name '*.java')
-          $BT/d8 --min-api 26 --lib $JAR --output build $(find build/classes -name '*.class')
-          cp build/unsigned.apk build/app.apk
-          (cd build && zip -q -j app.apk classes.dex)
-          $BT/zipalign -f -p 4 build/app.apk build/aligned.apk
-          $BT/apksigner sign --ks signing.jks --ks-pass pass:ezhuthu --key-pass pass:ezhuthu \
-            --ks-key-alias ezhuthu --out Ezhuthu.apk build/aligned.apk
+          git lfs install
+          GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 https://github.com/ashb155/uktam /tmp/uktam
+          (cd /tmp/uktam && git lfs pull --include "asr_assets/src/main/assets/ml/*")
+          mkdir -p model-ml && cp /tmp/uktam/asr_assets/src/main/assets/ml/* model-ml/
+          echo "4e16afa2eabb456fdecdfbedc9ccb2bd1fa5f93f03dcbfc16a6374499bb62133  model-ml/model.int8.onnx" | sha256sum -c -
+
+      - name: Put the app screen and the model into the APK assets
+        run: |
+          set -e
+          A=androidapp/app/src/main/assets
+          rm -rf $A && mkdir -p $A/web $A/ml
+          cp web/index.html web/*.js $A/web/
+          cp model-ml/model.int8.onnx model-ml/tokens.txt $A/ml/
+          ls -la $A/web $A/ml
+
+      - name: Build and sign
+        run: |
+          set -e
+          gradle -p androidapp assembleRelease --no-daemon --stacktrace
+          cp androidapp/app/build/outputs/apk/release/app-release.apk Ezhuthu.apk
+          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)
           $BT/apksigner verify --print-certs Ezhuthu.apk
+          unzip -l Ezhuthu.apk | grep -E "libsherpa|libonnxruntime|model.int8.onnx|tokens.txt|assets/web/offline.js"
+          ls -la Ezhuthu.apk
+
       - uses: actions/upload-artifact@v4
-        with: { name: Ezhuthu-apk, path: android/Ezhuthu.apk }
+        with: { name: Ezhuthu-apk, path: Ezhuthu.apk }
+
       - name: Publish APK as a release
         if: github.ref == 'refs/heads/main'
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
           gh release delete latest --yes --cleanup-tag -R ${{ github.repository }} || true
-          gh release create latest android/Ezhuthu.apk -R ${{ github.repository }} \
+          gh release create latest Ezhuthu.apk -R ${{ github.repository }} \
             --title "Ezhuthu (latest build)" --notes "Built from ${{ github.sha }}"
