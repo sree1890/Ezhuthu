@@ -122,6 +122,22 @@ with sync_playwright() as p:
     page.wait_for_function("document.getElementById('status').textContent === 'Listening'", timeout=6000)
     check('reconnects after a dropped connection', True)
 
+    # 4b. Mic track killed (another app took the mic) -> mic restarts by itself
+    page.evaluate("window.__ez.mic.stream.getAudioTracks()[0].stop()")
+    page.wait_for_timeout(5000)
+    check('mic restarts after being cut off', page.evaluate('window.__ez.mic.healthy()'))
+    a1 = page.evaluate('window.__wsLog.audio'); page.wait_for_timeout(1500)
+    check('audio flows again after mic restart', page.evaluate('window.__wsLog.audio') > a1 + 5)
+
+    # 4c. Google goes quiet while someone is talking -> fresh connection
+    page.evaluate('window.__mockActive = false')
+    s2 = page.evaluate('window.__wsLog.sockets')
+    speaking = page.evaluate('window.__ez.mic.level')
+    page.wait_for_function(f'window.__wsLog.sockets > {s2}', timeout=25000)
+    check('refreshes connection when Google stops sending text', True, speaking)
+    mx = page.evaluate("new Promise(r => { let m = 0; const i = setInterval(() => { m = Math.max(m, parseFloat(document.getElementById('level').style.width) || 0); }, 50); setTimeout(() => { clearInterval(i); r(m); }, 3000); })")
+    check('level bar moves with sound', mx > 0, mx)
+
     # 5. Pause, save .docx and .txt
     page.click('#startBtn')
     page.wait_for_timeout(3000)

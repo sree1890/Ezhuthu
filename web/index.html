@@ -15,6 +15,8 @@
   #status { font-size:13px; color:var(--gd); flex:1; text-align:right; line-height:1.3; }
   #status.err { color:#ff6b6b; }
   #status.live::before { content:"● "; color:#ff3b3b; }
+  #levelWrap { height:3px; background:#032; }
+  #level { height:3px; width:0; background:var(--g); transition:width .15s; }
   #history { flex:1 1 55%; overflow-y:auto; padding:10px 12px; font-size:var(--hs); line-height:1.6;
     border-bottom:1px dashed #0a5; }
   .line { margin:0 0 8px; }
@@ -57,6 +59,7 @@
   <div class="title">EZHUTHU · എഴുത്ത്</div>
   <div id="status">Ready</div>
 </header>
+<div id="levelWrap"><div id="level"></div></div>
 
 <div id="history"><div class="empty">Tap START and speak Malayalam. The full transcript builds up here with times.</div></div>
 <div id="live"></div>

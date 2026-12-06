@@ -1,7 +1,7 @@
 // Ezhuthu UI: live Malayalam transcript, split screen, sessions, save to .docx / .txt.
 (function () {
   'use strict';
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
   const $ = (id) => document.getElementById(id);
   const LS = {
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
@@ -149,7 +149,52 @@
   }
 
   // ---------- start / pause ----------
-  let mic = null, lt = null, listening = false;
+  let mic = null, lt = null, listening = false, watchdog = null, restarting = false;
+  const levelEl = document.getElementById('level');
+
+  function makeMic() {
+    let n = 0;
+    const m = new Ezhuthu.Mic((b64) => {
+      if (lt) lt.sendAudio(b64);
+      if (levelEl && (n++ & 1) === 0) levelEl.style.width = Math.min(100, Math.round(m.level * 600)) + '%';
+    });
+    m.onTrouble = () => { if (listening) restartMic('mic interrupted'); };
+    return m;
+  }
+
+  async function restartMic(why) {
+    if (restarting || !listening) return;
+    restarting = true;
+    setStatus('connecting', 'Mic restarting…');
+    try { if (mic) mic.stop(); } catch (e) {}
+    mic = makeMic();
+    try {
+      await mic.start();
+      if (lt && lt.connected) setStatus('live', 'Listening');
+    } catch (e) {
+      setStatus('error', 'Microphone busy (another app?) – retrying');
+    }
+    restarting = false;
+  }
+
+  // Every 2 s: keep the mic alive, and refresh Google if it goes quiet while people are talking.
+  function tick() {
+    if (!listening) return;
+    if (mic && levelEl) levelEl.style.width = Math.min(100, Math.round(mic.level * 600)) + '%';
+    if (mic && !restarting && !mic.healthy()) { restartMic('mic silent'); return; }
+    if (lt && mic && lt.connected) {
+      const now = Date.now();
+      const talkingRecently = now - mic.lastSpeechAt < 4000;
+      if (talkingRecently && now - lt.lastTextAt > 15000) {
+        setStatus('connecting', 'Refreshing connection…');
+        lt.refresh();
+      }
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && listening) setTimeout(tick, 300);
+  });
 
   async function start() {
     if (!settings.key) { toast('Paste your Google key in ☰ Settings first'); openSheet('menuSheet'); return; }
@@ -166,7 +211,9 @@
       onFatal: () => { if (listening) pause(true); },
     });
     lt.start();
-    mic = new Ezhuthu.Mic((b64) => lt && lt.sendAudio(b64));
+    mic = makeMic();
+    clearInterval(watchdog);
+    watchdog = setInterval(tick, 2000);
     try {
       await mic.start();
     } catch (e) {
@@ -178,6 +225,8 @@
 
   function pause(keepStatus) {
     listening = false;
+    clearInterval(watchdog);
+    if (levelEl) levelEl.style.width = '0%';
     startBtn.textContent = 'START';
     if (mic) { mic.stop(); mic = null; }
     if (lt) { const l = lt; lt = null; l.stop(); }
@@ -342,5 +391,5 @@
   if (!settings.key) setStatus('', 'Add key in ☰');
 
   // test hooks
-  window.__ez = { onInterim, onFinal, commit, get session() { return session; }, buildTxt, saveSession, settings };
+  window.__ez = { get mic() { return mic; }, get lt() { return lt; }, tick, onInterim, onFinal, commit, get session() { return session; }, buildTxt, saveSession, settings };
 })();

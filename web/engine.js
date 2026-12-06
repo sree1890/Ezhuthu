@@ -55,6 +55,16 @@
       this.ctx = null; this.stream = null; this.node = null; this.src = null;
       this.acc = new Float32Array(0);
       this.level = 0;
+      this.lastChunkAt = 0;
+      this.lastSpeechAt = 0;
+      this.onTrouble = null; // called when the mic track ends or is taken by another app
+    }
+
+    /** True if the mic is producing audio right now. */
+    healthy() {
+      const t = this.stream && this.stream.getAudioTracks()[0];
+      return !!(this.ctx && this.ctx.state === 'running' && t && t.readyState === 'live' && !t.muted &&
+        Date.now() - this.lastChunkAt < 2500);
     }
 
     async start() {
@@ -64,6 +74,15 @@
       const AC = global.AudioContext || global.webkitAudioContext;
       try { this.ctx = new AC({ sampleRate: 16000 }); } catch (e) { this.ctx = new AC(); }
       if (this.ctx.state === 'suspended') await this.ctx.resume();
+      this.ctx.onstatechange = () => {
+        if (this.ctx && this.ctx.state !== 'running' && this.ctx.state !== 'closed') this.ctx.resume().catch(() => {});
+      };
+      const track = this.stream.getAudioTracks()[0];
+      if (track) {
+        track.onended = () => this.onTrouble && this.onTrouble('ended');
+        track.onmute = () => this.onTrouble && this.onTrouble('muted');
+      }
+      this.lastChunkAt = Date.now();
       const resample = makeResampler(this.ctx.sampleRate, 16000);
       this.src = this.ctx.createMediaStreamSource(this.stream);
 
@@ -96,6 +115,8 @@
         let sum = 0;
         for (let i = 0; i < piece.length; i++) sum += piece[i] * piece[i];
         this.level = Math.sqrt(sum / piece.length);
+        this.lastChunkAt = Date.now();
+        if (this.level > 0.015) this.lastSpeechAt = this.lastChunkAt;
         const pcm = floatToPcm16(piece);
         this.onChunk(b64FromBytes(new Uint8Array(pcm.buffer)));
         off += CH;
@@ -130,7 +151,15 @@
       this.retries = 0;
       this.rotateTimer = null;
       this.setupFailures = 0;
+      this.lastTextAt = 0;
     }
+
+    /** Start a fresh connection without a gap (used when Google stops sending text). */
+    refresh() {
+      if (this.running && !this.pending) { this.lastTextAt = Date.now(); this._open('rotate'); }
+    }
+
+    get connected() { return !!(this.active && this.active.ready); }
 
     start() {
       this.running = true;
@@ -216,6 +245,7 @@
         s.ready = true;
         this.setupFailures = 0;
         this.retries = 0;
+        this.lastTextAt = Date.now();
         try { localStorage.setItem('ez_model_idx', String(this.modelIdx)); } catch (e) {}
         const old = this.active;
         this.active = s;
@@ -232,9 +262,11 @@
       const sc = msg.serverContent;
       if (!sc) return;
       if (sc.interimInputTranscription && typeof sc.interimInputTranscription.text === 'string') {
+        this.lastTextAt = Date.now();
         if (!s.retired || s === this.active) this.o.onInterim(sc.interimInputTranscription.text);
       }
       if (sc.inputTranscription && typeof sc.inputTranscription.text === 'string') {
+        this.lastTextAt = Date.now();
         this.o.onFinal(sc.inputTranscription.text);
       }
       if (sc.turnComplete || sc.generationComplete) this.o.onTurnEnd && this.o.onTurnEnd();
@@ -270,6 +302,9 @@
       }
       if (/quota|exhausted|rate/i.test(reason)) this._status('error', 'Google free limit reached; retrying…');
       // Reconnect if nothing else is already taking over.
+      if (this.active && !this.pending && !s.ready) {
+        setTimeout(() => { if (this.running && !this.pending) this._open('rotate'); }, 3000);
+      }
       if (!this.active && !this.pending) {
         const delay = Math.min(10000, 600 * Math.pow(2, this.retries++));
         if (!/quota|exhausted|rate/i.test(reason)) this._status('connecting', 'Reconnecting…');
