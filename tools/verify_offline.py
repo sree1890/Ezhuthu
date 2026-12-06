@@ -23,26 +23,34 @@ def run(name, audio, ref=None):
     if ref: print('REF:', ref)
     print('OUT:', s.result.text)
 
-# 1. Real Malayalam speech from Google FLEURS (via the Hugging Face dataset viewer)
+# 1. Real Malayalam speech from public datasets (via the Hugging Face dataset viewer)
 got = 0
-for ds, cfg in [('google/fleurs', 'ml_in'), ('Shubhamk/fleurs-ml', 'default')]:
+CANDIDATES = [('thennal/IMaSC', None, 'train'), ('smcproject/MSC', None, 'train'), ('thennal/msc', None, 'train'),
+              ('ai4bharat/kathbath', 'malayalam', 'valid'), ('kavyamanohar/ml-sentences', None, 'train'),
+              ('google/fleurs', 'ml_in', 'validation')]
+for ds, cfg, split in CANDIDATES:
+    if got >= 3: break
     try:
+        if cfg is None:
+            info = requests.get('https://datasets-server.huggingface.co/splits', params={'dataset': ds}, timeout=60).json()
+            sp = info.get('splits') or []
+            if not sp: print(ds, 'no splits:', str(info)[:150]); continue
+            cfg, split = sp[0]['config'], sp[0]['split']
         r = requests.get('https://datasets-server.huggingface.co/rows', params={
-            'dataset': ds, 'config': cfg, 'split': 'test', 'offset': 0, 'length': 3}, timeout=60)
-        rows = r.json().get('rows', [])
+            'dataset': ds, 'config': cfg, 'split': split, 'offset': 5, 'length': 3}, timeout=90)
+        j = r.json(); rows = j.get('rows', [])
+        if not rows: print(ds, 'no rows:', str(j)[:150]); continue
         for i, row in enumerate(rows):
             rowd = row['row']
-            aud = rowd.get('audio')
-            src = aud[0]['src'] if isinstance(aud, list) else (aud or {}).get('src')
-            if not src: continue
-            p = f'/tmp/fleurs{i}'
-            open(p, 'wb').write(requests.get(src, timeout=60).content)
-            run(f'FLEURS {i}', to16k(p), rowd.get('transcription') or rowd.get('raw_transcription'))
+            aud = next((v for k, v in rowd.items() if isinstance(v, list) and v and isinstance(v[0], dict) and 'src' in v[0]), None)
+            if not aud: print(ds, 'no audio column', list(rowd)); break
+            ref = next((rowd[k] for k in ('transcription', 'text', 'sentence', 'transcript', 'raw_transcription') if k in rowd), None)
+            p = f'/tmp/clip_{got}'
+            open(p, 'wb').write(requests.get(aud[0]['src'], timeout=60).content)
+            run(f'{ds} #{i}', to16k(p), ref)
             got += 1
-        if got: break
-        print(ds, 'gave no rows:', str(r.json())[:200])
     except Exception as e:
-        print('FLEURS fetch failed:', ds, e)
+        print('fetch failed:', ds, e)
 
 # 2. Synthetic Malayalam (espeak-ng) as a fallback check
 txt = 'നമസ്കാരം. ഇന്നത്തെ മീറ്റിംഗ് പത്തു മണിക്ക് തുടങ്ങും.'
