@@ -13,7 +13,8 @@ android {
         targetSdk = 35
         versionCode = 5
         versionName = "2.0.0"
-        ndk { abiFilters += listOf("arm64-v8a") }
+        // phones are arm64; the build check also makes an x86_64 copy for the emulator
+        ndk { abiFilters += listOf((project.findProperty("testAbi") as String?) ?: "arm64-v8a") }
     }
 
     signingConfigs {

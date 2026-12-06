@@ -102,6 +102,7 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
         }
         web.loadUrl("https://$HOST/index.html")
+        if (intent.getBooleanExtra("selftest", false)) offline?.selfTest()
     }
 
     private fun mime(p: String) = when {
