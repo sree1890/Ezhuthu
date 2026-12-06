@@ -24,4 +24,6 @@ jobs:
           pip install sherpa-onnx==1.13.3 soundfile numpy requests
           sudo apt-get update -qq && sudo apt-get install -y -qq espeak-ng ffmpeg >/dev/null
       - name: Transcribe Malayalam test clips
-        run: python tools/verify_offline.py /tmp/uktam/asr_assets/src/main/assets/ml
+        run: |
+          echo "=== no padding"; python tools/verify_offline.py /tmp/uktam/asr_assets/src/main/assets/ml
+          echo "=== 0.5 s padding"; PAD_S=0.5 python tools/verify_offline.py /tmp/uktam/asr_assets/src/main/assets/ml

@@ -15,7 +15,9 @@ def to16k(path):
     a, sr = sf.read(out, dtype='float32')
     return a
 
+PAD = np.zeros(int(16000 * float(os.environ.get('PAD_S', '0'))), dtype='float32')
 def run(name, audio, ref=None):
+    audio = np.concatenate([PAD, audio, PAD])
     s = rec.create_stream()
     s.accept_waveform(16000, audio)
     t = time.time(); rec.decode_stream(s); dt = time.time() - t
