@@ -1,0 +1,27 @@
+name: Verify offline Malayalam engine
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/verify-offline.yml', 'tools/verify_offline.py']
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch IndicConformer Malayalam model (from the Uktam repo, MIT model / GPL-3.0 app)
+        run: |
+          set -e
+          git lfs install
+          GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 https://github.com/ashb155/uktam /tmp/uktam
+          cd /tmp/uktam && git lfs pull --include "asr_assets/src/main/assets/ml/*"
+          ls -la asr_assets/src/main/assets/ml
+          sha256sum asr_assets/src/main/assets/ml/*
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - name: Install sherpa-onnx and test audio tools
+        run: |
+          pip install sherpa-onnx==1.13.3 soundfile numpy requests
+          sudo apt-get update -qq && sudo apt-get install -y -qq espeak-ng ffmpeg >/dev/null
+      - name: Transcribe Malayalam test clips
+        run: python tools/verify_offline.py /tmp/uktam/asr_assets/src/main/assets/ml
