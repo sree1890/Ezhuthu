@@ -56,6 +56,21 @@ MOCK = r"""
     close(code, reason) { this._close(code || 1000, reason || ''); }
   }
   window.WebSocket = FakeWS;
+  window.__recov = [];
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async (url, init) => {
+    if (String(url).includes('generativelanguage')) {
+      const body = JSON.parse(init.body);
+      window.__recov.push({ url: String(url), body });
+      if (String(url).includes('interactions') && window.__interactionsFail) return new Response('{}', { status: 400 });
+      const txt = 'വിട്ടുപോയ വാക്കുകൾ തിരികെ കിട്ടി.';
+      const j = String(url).includes('interactions')
+        ? { steps: [{ type: 'model_output', content: [{ type: 'text', text: txt }] }] }
+        : { candidates: [{ content: { parts: [{ text: 'ജെമിനി വഴി കിട്ടി.' }] } }] };
+      return new Response(JSON.stringify(j), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return realFetch(url, init);
+  };
 })();
 """
 
@@ -135,6 +150,28 @@ with sync_playwright() as p:
     speaking = page.evaluate('window.__ez.mic.level')
     page.wait_for_function(f'window.__wsLog.sockets > {s2}', timeout=25000)
     check('refreshes connection when Google stops sending text', True, speaking)
+    # 4d. the stalled stretch is re-transcribed and inserted, marked as recovered
+    page.wait_for_function("window.__recov.length >= 1", timeout=15000)
+    r0 = page.evaluate('window.__recov[0]')
+    check('missed audio sent to file transcriber', 'interactions' in r0['url'] and r0['body']['model'] == 'gemini-3.5-transcribe'
+          and r0['body']['input'][0]['mime_type'] == 'audio/wav', r0['url'])
+    check('recovery asks for Malayalam only', r0['body']['generation_config']['transcription_config']['language_codes'] == ['ml-IN'])
+    wavlen = page.evaluate("atob(window.__recov[0].body.input[0].data).length")
+    check('recovery audio is a real WAV piece (>1 s)', wavlen > 44 + 32000, wavlen)
+    page.wait_for_function("document.querySelector('#history .rec')", timeout=8000)
+    check('recovered line inserted with ↺ mark', 'വിട്ടുപോയ വാക്കുകൾ തിരികെ കിട്ടി.' in page.inner_text('#history'))
+    hist = page.eval_on_selector_all('#history .line', 'els => els.map(e => e.textContent)')
+    check('recovered line placed in time order', [l for l in hist if 'വിട്ടുപോയ' in l] and hist.index([l for l in hist if 'വിട്ടുപോയ' in l][0]) >= 3, hist)
+
+    # 4e. if the file transcriber refuses, falls back to Gemini Flash
+    page.evaluate('window.__interactionsFail = true; window.__recov = []')
+    page.evaluate("window.__ez.lt.lastFinalAt = Date.now() - 6000; window.__ez.lt.refresh()")
+    page.wait_for_function("window.__recov.some(r => r.url.includes('generateContent'))", timeout=15000)
+    check('falls back to Gemini Flash for recovery', True)
+    page.wait_for_function("document.getElementById('history').innerText.includes('ജെമിനി വഴി കിട്ടി.')", timeout=8000)
+    check('fallback text inserted', True)
+    page.evaluate('window.__interactionsFail = false')
+
     mx = page.evaluate("new Promise(r => { let m = 0; const i = setInterval(() => { m = Math.max(m, parseFloat(document.getElementById('level').style.width) || 0); }, 50); setTimeout(() => { clearInterval(i); r(m); }, 3000); })")
     check('level bar moves with sound', mx > 0, mx)
 

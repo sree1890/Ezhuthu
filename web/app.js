@@ -1,7 +1,7 @@
 // Ezhuthu UI: live Malayalam transcript, split screen, sessions, save to .docx / .txt.
 (function () {
   'use strict';
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const $ = (id) => document.getElementById(id);
   const LS = {
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
@@ -105,6 +105,7 @@
     const p = document.createElement('p');
     p.className = 'line';
     if (settings.times) { const t = document.createElement('span'); t.className = 't'; t.textContent = fmtTime(l.t); p.appendChild(t); }
+    if (l.rec) { const r = document.createElement('span'); r.className = 'rec'; r.textContent = '↺ '; r.title = 'Recovered'; p.appendChild(r); }
     p.appendChild(document.createTextNode(l.text));
     return p;
   }
@@ -150,11 +151,57 @@
 
   // ---------- start / pause ----------
   let mic = null, lt = null, listening = false, watchdog = null, restarting = false;
+  const audio = new Ezhuthu.AudioStore();
+
+  // ---------- recovery of missed stretches ----------
+  const gapQueue = [];
+  let recovering = false;
+  function onGap(t0, t1, why) {
+    t0 = Math.max(t0 - 1000, t1 - 90000); // a little lead-in; at most 90 s per piece
+    t1 = t1 + 500;
+    if (!audio.hasSpeech(t0, t1)) return;
+    const last = gapQueue[gapQueue.length - 1];
+    if (last && t0 <= last.t1) { last.t1 = Math.max(last.t1, t1); return; }
+    gapQueue.push({ t0, t1, why, tries: 0, sid: session.id, wav: null });
+    setTimeout(runRecovery, 2000);
+  }
+  async function runRecovery() {
+    if (recovering || !gapQueue.length) return;
+    recovering = true;
+    const g = gapQueue[0];
+    if (!g.wav) g.wav = audio.wav(g.t0, g.t1);
+    try {
+      const vocab = settings.vocab.split(/\n|,/).map((s) => s.trim()).filter(Boolean);
+      const text = g.wav ? await Ezhuthu.recoverText(settings.key.trim(), g.wav, {
+        languageCodes: settings.manglish ? ['ml-IN', 'en-IN'] : ['ml-IN'], vocab, mixEnglish: settings.manglish }) : '';
+      gapQueue.shift();
+      if (text && g.sid === session.id) insertRecovered(g.t0 + 1000, text);
+    } catch (e) {
+      g.tries++;
+      if (g.tries >= 3) gapQueue.shift();
+      else setTimeout(runRecovery, 6000 * g.tries);
+    }
+    recovering = false;
+    if (gapQueue.length) setTimeout(runRecovery, 800);
+  }
+  function insertRecovered(t, text) {
+    const parts = splitSentences(text);
+    if (!parts.length) return;
+    let i = session.lines.length;
+    while (i > 0 && session.lines[i - 1].t > t) i--;
+    const add = parts.map((p) => ({ t, text: p, rec: true }));
+    session.lines.splice(i, 0, ...add);
+    persistCurrent();
+    renderHistory();
+    toast('↺ Recovered ' + add.length + ' missed line' + (add.length > 1 ? 's' : ''));
+  }
+
   const levelEl = document.getElementById('level');
 
   function makeMic() {
     let n = 0;
-    const m = new Ezhuthu.Mic((b64) => {
+    const m = new Ezhuthu.Mic((b64, pcm, level, t) => {
+      audio.push(pcm, level, t);
       if (lt) lt.sendAudio(b64);
       if (levelEl && (n++ & 1) === 0) levelEl.style.width = Math.min(100, Math.round(m.level * 600)) + '%';
     });
@@ -206,7 +253,8 @@
       key: settings.key.trim(),
       languageCodes: settings.manglish ? ['ml-IN', 'en-IN'] : ['ml-IN'],
       vocab,
-      onInterim, onFinal, onTurnEnd: commit,
+      onInterim, onFinal, onTurnEnd: commit, onGap,
+      onLost: () => { interim = ''; commit(); renderLive(); },
       onStatus: setStatus,
       onFatal: () => { if (listening) pause(true); },
     });
@@ -251,6 +299,7 @@
     const saved = archiveCurrent();
     session = newSession();
     recent.length = 0; pending = ''; interim = ''; utterStart = 0;
+    audio.clear(); gapQueue.length = 0;
     LS.set(K.current, JSON.stringify(session));
     renderHistory(); renderLive();
     toast(saved ? 'Cleared. The old transcript is kept in ☰ Last 5 sessions.' : 'Cleared');
@@ -391,5 +440,5 @@
   if (!settings.key) setStatus('', 'Add key in ☰');
 
   // test hooks
-  window.__ez = { get mic() { return mic; }, get lt() { return lt; }, tick, onInterim, onFinal, commit, get session() { return session; }, buildTxt, saveSession, settings };
+  window.__ez = { audio, gapQueue, get mic() { return mic; }, get lt() { return lt; }, tick, onInterim, onFinal, commit, get session() { return session; }, buildTxt, saveSession, settings };
 })();

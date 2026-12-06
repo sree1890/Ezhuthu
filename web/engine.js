@@ -118,7 +118,7 @@
         this.lastChunkAt = Date.now();
         if (this.level > 0.015) this.lastSpeechAt = this.lastChunkAt;
         const pcm = floatToPcm16(piece);
-        this.onChunk(b64FromBytes(new Uint8Array(pcm.buffer)));
+        this.onChunk(b64FromBytes(new Uint8Array(pcm.buffer)), pcm, this.level, this.lastChunkAt);
         off += CH;
       }
       this.acc = buf.slice(off);
@@ -152,11 +152,27 @@
       this.rotateTimer = null;
       this.setupFailures = 0;
       this.lastTextAt = 0;
+      this.lastFinalAt = 0;
+      this.dropStart = 0;
+      this.dropEnd = 0;
+      this.lostAt = 0;
+    }
+
+    /** Report a stretch of audio that may not have been transcribed. */
+    _gap(t0, t1, why) {
+      if (t1 - t0 < 400) return;
+      this.o.onGap && this.o.onGap(t0, t1, why);
     }
 
     /** Start a fresh connection without a gap (used when Google stops sending text). */
     refresh() {
-      if (this.running && !this.pending) { this.lastTextAt = Date.now(); this._open('rotate'); }
+      if (this.running && !this.pending) {
+        const now = Date.now();
+        this._gap(Math.max(this.lastFinalAt, now - 60000), now, 'stalled');
+        this.lastFinalAt = now;
+        this.lastTextAt = now;
+        this._open('rotate');
+      }
     }
 
     get connected() { return !!(this.active && this.active.ready); }
@@ -173,14 +189,18 @@
         if (this.buffer.length) this._flush(s);
         s.ws.send(JSON.stringify({ realtimeInput: { audio: { data: b64, mimeType: 'audio/pcm;rate=16000' } } }));
       } else if (this.running) {
-        this.buffer.push(b64);
-        if (this.buffer.length > MAX_BUFFER_CHUNKS) this.buffer.shift();
+        this.buffer.push({ b64, t: Date.now() });
+        if (this.buffer.length > MAX_BUFFER_CHUNKS) {
+          const d = this.buffer.shift();
+          if (!this.dropStart) this.dropStart = d.t;
+          this.dropEnd = d.t + 100;
+        }
       }
     }
 
     _flush(s) {
       const b = this.buffer; this.buffer = [];
-      for (const c of b) s.ws.send(JSON.stringify({ realtimeInput: { audio: { data: c, mimeType: 'audio/pcm;rate=16000' } } }));
+      for (const c of b) s.ws.send(JSON.stringify({ realtimeInput: { audio: { data: c.b64, mimeType: 'audio/pcm;rate=16000' } } }));
     }
 
     async stop() {
@@ -248,6 +268,15 @@
         this.lastTextAt = Date.now();
         try { localStorage.setItem('ez_model_idx', String(this.modelIdx)); } catch (e) {}
         const old = this.active;
+        if (!old && this.lostAt) {
+          // Words after the last finished line on the dead connection, plus any audio that overflowed the buffer.
+          const start = Math.max(this.lastFinalAt || this.lostAt, this.lostAt - 30000);
+          const end = this.dropStart ? Math.max(this.dropEnd, this.lostAt) : this.lostAt;
+          this._gap(start, end, 'dropped');
+          this.o.onLost && this.o.onLost();
+          this.lostAt = this.dropStart = this.dropEnd = 0;
+          this.lastFinalAt = Date.now();
+        }
         this.active = s;
         if (this.pending === s) this.pending = null;
         if (old && old !== s) this._retire(old, 4000);
@@ -267,6 +296,7 @@
       }
       if (sc.inputTranscription && typeof sc.inputTranscription.text === 'string') {
         this.lastTextAt = Date.now();
+        if (sc.inputTranscription.text.trim()) this.lastFinalAt = this.lastTextAt;
         this.o.onFinal(sc.inputTranscription.text);
       }
       if (sc.turnComplete || sc.generationComplete) this.o.onTurnEnd && this.o.onTurnEnd();
@@ -278,6 +308,7 @@
       if (s === this.pending) this.pending = null;
       if (wasActive) this.active = null;
       if (s.retired || !this.running) return;
+      if (wasActive && s.ready && !this.lostAt) this.lostAt = Date.now();
 
       const reason = (ev && ev.reason) || '';
       if (!s.ready) {
@@ -316,4 +347,87 @@
   }
 
   global.Ezhuthu = { Mic, LiveTranscriber, MODELS, makeResampler, floatToPcm16 };
+
+  // ---------- recent audio store (last 10 minutes, in memory only) ----------
+  class AudioStore {
+    constructor(keepMs = 10 * 60 * 1000) { this.keepMs = keepMs; this.chunks = []; }
+    push(pcm, level, t) {
+      this.chunks.push({ pcm, level, t });
+      const cut = t - this.keepMs;
+      while (this.chunks.length && this.chunks[0].t < cut) this.chunks.shift();
+    }
+    clear() { this.chunks = []; }
+    /** Chunks whose 100 ms window overlaps [t0, t1]. */
+    slice(t0, t1) { return this.chunks.filter((c) => c.t >= t0 && c.t - 100 <= t1); }
+    hasSpeech(t0, t1, minMs = 500) {
+      return this.slice(t0, t1).filter((c) => c.level > 0.015).length * 100 >= minMs;
+    }
+    wav(t0, t1) {
+      const parts = this.slice(t0, t1);
+      const n = parts.reduce((a, c) => a + c.pcm.length, 0);
+      if (!n) return null;
+      const buf = new ArrayBuffer(44 + n * 2);
+      const v = new DataView(buf);
+      const w = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+      w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+      v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+      v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+      w(36, 'data'); v.setUint32(40, n * 2, true);
+      let off = 44;
+      for (const c of parts) { new Int16Array(buf, off, c.pcm.length).set(c.pcm); off += c.pcm.length * 2; }
+      return new Uint8Array(buf);
+    }
+  }
+
+  // ---------- re-transcribes missed pieces with Google's file transcriber ----------
+  const PROMPT_ML = 'Transcribe this Malayalam speech exactly. Write everything in Malayalam script only, ' +
+    'including any English words spoken. Output only the transcript text, nothing else. If there is no speech, output nothing.';
+  const PROMPT_MIX = 'Transcribe this Malayalam speech exactly in Malayalam script; write English words in English letters. ' +
+    'Output only the transcript text, nothing else. If there is no speech, output nothing.';
+
+  function pickText(j) {
+    if (!j) return '';
+    if (typeof j.output_text === 'string') return j.output_text;
+    if (typeof j.outputText === 'string') return j.outputText;
+    let out = '';
+    for (const st of j.steps || []) for (const c of st.content || []) if (typeof c.text === 'string') out += c.text;
+    for (const o of j.outputs || []) if (typeof o.text === 'string') out += o.text;
+    const parts = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts;
+    for (const p of parts || []) if (typeof p.text === 'string' && !p.thought) out += p.text;
+    return out;
+  }
+
+  async function recoverText(key, wavBytes, opts) {
+    const data = b64FromBytes(wavBytes);
+    const H = { 'Content-Type': 'application/json', 'x-goog-api-key': key };
+    const tc = { language_codes: opts.languageCodes };
+    if (opts.vocab && opts.vocab.length) tc.custom_vocabulary = opts.vocab.slice(0, 1000);
+    const tries = [
+      () => fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST', headers: H, body: JSON.stringify({
+          model: 'gemini-3.5-transcribe',
+          input: [{ type: 'audio', data, mime_type: 'audio/wav' }],
+          generation_config: { transcription_config: tc },
+        }) }),
+      () => fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent', {
+        method: 'POST', headers: H, body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: opts.mixEnglish ? PROMPT_MIX : PROMPT_ML }, { inlineData: { mimeType: 'audio/wav', data } }] }],
+          generationConfig: { temperature: 0 },
+        }) }),
+    ];
+    let lastErr = '';
+    for (const t of tries) {
+      try {
+        const r = await t();
+        if (!r.ok) { lastErr = r.status + ''; continue; }
+        const text = pickText(await r.json()).trim();
+        return text;
+      } catch (e) { lastErr = String(e); }
+    }
+    throw new Error(lastErr || 'failed');
+  }
+
+  global.Ezhuthu.AudioStore = AudioStore;
+  global.Ezhuthu.recoverText = recoverText;
+  global.Ezhuthu.pickText = pickText;
 })(typeof window !== 'undefined' ? window : globalThis);
