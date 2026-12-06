@@ -1,7 +1,7 @@
 // Ezhuthu UI: live Malayalam transcript, split screen, sessions, save to .docx / .txt.
 (function () {
   'use strict';
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const $ = (id) => document.getElementById(id);
   const LS = {
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
@@ -151,25 +151,27 @@
 
   // ---------- start / pause ----------
   let mic = null, lt = null, listening = false, watchdog = null, restarting = false;
-  const audio = new Ezhuthu.AudioStore();
+  const audio = new Ezhuthu.TempAudio();
+  audio.clear(); // nothing is kept between app launches
 
   // ---------- recovery of missed stretches ----------
   const gapQueue = [];
   let recovering = false;
-  function onGap(t0, t1, why) {
+  async function onGap(t0, t1, why) {
     t0 = Math.max(t0 - 1000, t1 - 90000); // a little lead-in; at most 90 s per piece
     t1 = t1 + 500;
-    if (!audio.hasSpeech(t0, t1)) return;
+    await new Promise((r) => setTimeout(r, 1200)); // let the end of the piece arrive
+    if (!(await audio.hasSpeech(t0, t1))) return;
     const last = gapQueue[gapQueue.length - 1];
     if (last && t0 <= last.t1) { last.t1 = Math.max(last.t1, t1); return; }
-    gapQueue.push({ t0, t1, why, tries: 0, sid: session.id, wav: null });
+    gapQueue.push({ t0, t1, why, tries: 0, sid: session.id, wav: null, at: Date.now() });
     setTimeout(runRecovery, 2000);
   }
   async function runRecovery() {
     if (recovering || !gapQueue.length) return;
     recovering = true;
     const g = gapQueue[0];
-    if (!g.wav) g.wav = audio.wav(g.t0, g.t1);
+    if (!g.wav) g.wav = await audio.wav(g.t0, g.t1);
     try {
       const vocab = settings.vocab.split(/\n|,/).map((s) => s.trim()).filter(Boolean);
       const text = g.wav ? await Ezhuthu.recoverText(settings.key.trim(), g.wav, {
@@ -177,12 +179,23 @@
       gapQueue.shift();
       if (text && g.sid === session.id) insertRecovered(g.t0 + 1000, text);
     } catch (e) {
+      // e.g. Google's free limit: keep trying for up to an hour, using the saved audio
       g.tries++;
-      if (g.tries >= 3) gapQueue.shift();
-      else setTimeout(runRecovery, 6000 * g.tries);
+      if (Date.now() - g.at > 60 * 60 * 1000) gapQueue.shift();
+      else { recovering = false; setTimeout(runRecovery, Math.min(30000, 6000 * g.tries)); maybeDelete(); return; }
     }
     recovering = false;
     if (gapQueue.length) setTimeout(runRecovery, 800);
+    maybeDelete();
+  }
+
+  // Delete the temporary audio once the transcript is complete: paused and nothing left to recover.
+  let deleteTimer = null;
+  function maybeDelete() {
+    clearTimeout(deleteTimer);
+    deleteTimer = setTimeout(() => {
+      if (!listening && !gapQueue.length && !recovering) audio.clear();
+    }, 5000);
   }
   function insertRecovered(t, text) {
     const parts = splitSentences(text);
@@ -279,6 +292,7 @@
     if (mic) { mic.stop(); mic = null; }
     if (lt) { const l = lt; lt = null; l.stop(); }
     setTimeout(commit, 2600); // let the last words arrive
+    maybeDelete();
     if (!keepStatus) setStatus('', 'Paused');
   }
 

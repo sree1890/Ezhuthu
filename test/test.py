@@ -62,6 +62,7 @@ MOCK = r"""
     if (String(url).includes('generativelanguage')) {
       const body = JSON.parse(init.body);
       window.__recov.push({ url: String(url), body });
+      if (window.__failAll > 0) { if (!String(url).includes('interactions')) window.__failAll--; return new Response('{}', { status: 429 }); }
       if (String(url).includes('interactions') && window.__interactionsFail) return new Response('{}', { status: 400 });
       const txt = 'വിട്ടുപോയ വാക്കുകൾ തിരികെ കിട്ടി.';
       const j = String(url).includes('interactions')
@@ -90,6 +91,7 @@ with sync_playwright() as p:
     page.on('pageerror', lambda e: errors.append(str(e)))
     page.goto(f'http://127.0.0.1:{PORT}/index.html')
 
+    page.evaluate('window.__ez.audio.mem.keepMs = 3000')  # force recovery to read from phone storage
     # 1. No key -> settings opens
     page.click('#startBtn')
     check('no key opens settings', page.is_visible('#menuSheet'))
@@ -157,7 +159,8 @@ with sync_playwright() as p:
           and r0['body']['input'][0]['mime_type'] == 'audio/wav', r0['url'])
     check('recovery asks for Malayalam only', r0['body']['generation_config']['transcription_config']['language_codes'] == ['ml-IN'])
     wavlen = page.evaluate("atob(window.__recov[0].body.input[0].data).length")
-    check('recovery audio is a real WAV piece (>1 s)', wavlen > 44 + 32000, wavlen)
+    check('recovery audio is a real WAV piece (>1 s), read back from phone storage', wavlen > 44 + 32000, wavlen)
+    check('audio is kept on the phone while recording', page.evaluate('window.__ez.audio.count()') > 0)
     page.wait_for_function("document.querySelector('#history .rec')", timeout=8000)
     check('recovered line inserted with ↺ mark', 'വിട്ടുപോയ വാക്കുകൾ തിരികെ കിട്ടി.' in page.inner_text('#history'))
     hist = page.eval_on_selector_all('#history .line', 'els => els.map(e => e.textContent)')
@@ -174,6 +177,13 @@ with sync_playwright() as p:
 
     mx = page.evaluate("new Promise(r => { let m = 0; const i = setInterval(() => { m = Math.max(m, parseFloat(document.getElementById('level').style.width) || 0); }, 50); setTimeout(() => { clearInterval(i); r(m); }, 3000); })")
     check('level bar moves with sound', mx > 0, mx)
+
+    # 4f. Google limit: recovery keeps retrying with the saved audio until it works
+    page.evaluate("window.__failAll = 2; window.__recov = []")
+    page.evaluate("window.__ez.lt.lastFinalAt = Date.now() - 6000; window.__ez.lt.refresh()")
+    page.wait_for_function("window.__recov.length >= 6", timeout=40000)
+    page.wait_for_function("window.__ez.gapQueue.length === 0", timeout=20000)
+    check('recovery retries after Google limit and succeeds', page.evaluate('window.__failAll') == 0)
 
     # 5. Pause, save .docx and .txt
     page.click('#startBtn')
@@ -194,6 +204,8 @@ with sync_playwright() as p:
     txt = open(dl2.value.path(), encoding='utf-8-sig').read()
     check('txt has times and text', '] നമസ്കാരം എല്ലാവർക്കും.' in txt and txt.startswith('Ezhuthu transcript'), txt[:200])
     page.click('#saveSheet [data-close]')
+    page.wait_for_timeout(4000)
+    check('temporary audio deleted once paused and complete', page.evaluate('window.__ez.audio.count()') == 0)
 
     # 6. Clear -> goes to last sessions; persists after reload
     page.click('#clearBtn')

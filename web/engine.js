@@ -430,4 +430,96 @@
   global.Ezhuthu.AudioStore = AudioStore;
   global.Ezhuthu.recoverText = recoverText;
   global.Ezhuthu.pickText = pickText;
+
+  // ---------- temporary audio: last 2 min in memory, the rest on the phone (IndexedDB) ----------
+  // Kept only while transcription is in progress; the app deletes it when the transcript is complete.
+  class TempAudio {
+    constructor(opts = {}) {
+      this.mem = new AudioStore(opts.memMs || 2 * 60 * 1000);
+      this.keepMs = opts.keepMs || 2 * 60 * 60 * 1000; // up to 2 hours
+      this.batch = []; this.db = null; this.firstT = 0;
+      this.ready = this._open();
+    }
+    _open() {
+      return new Promise((res) => {
+        try {
+          const rq = indexedDB.open('ez_temp_audio', 1);
+          rq.onupgradeneeded = () => { const os = rq.result.createObjectStore('b', { keyPath: 't0' }); };
+          rq.onsuccess = () => { this.db = rq.result; res(); };
+          rq.onerror = () => res();
+        } catch (e) { res(); }
+      });
+    }
+    push(pcm, level, t) {
+      this.mem.push(pcm, level, t);
+      if (!this.firstT) this.firstT = t;
+      this.batch.push({ pcm, level, t });
+      if (this.batch.length >= 50) this._flush(); // 5 s per record
+    }
+    _flush() {
+      if (!this.batch.length || !this.db) { this.batch = this.db ? [] : this.batch.slice(-50); return; }
+      const b = this.batch; this.batch = [];
+      const n = b.reduce((a, c) => a + c.pcm.length, 0);
+      const pcm = new Int16Array(n); let o = 0;
+      for (const c of b) { pcm.set(c.pcm, o); o += c.pcm.length; }
+      const rec = { t0: b[0].t, t1: b[b.length - 1].t, ts: b.map((c) => c.t), levels: b.map((c) => c.level), pcm: pcm.buffer };
+      try {
+        const tx = this.db.transaction('b', 'readwrite');
+        tx.objectStore('b').put(rec);
+        tx.objectStore('b').delete(IDBKeyRange.upperBound(rec.t1 - this.keepMs));
+      } catch (e) {}
+    }
+    async _chunksFromDisk(t0, t1) {
+      await this.ready;
+      if (!this.db) return [];
+      this._flush();
+      return new Promise((res) => {
+        const out = [];
+        try {
+          const tx = this.db.transaction('b', 'readonly');
+          const rq = tx.objectStore('b').openCursor(IDBKeyRange.bound(t0 - 6000, t1));
+          rq.onsuccess = () => {
+            const c = rq.result;
+            if (!c) { res(out); return; }
+            const r = c.value, all = new Int16Array(r.pcm);
+            const per = all.length / r.ts.length;
+            r.ts.forEach((t, i) => { if (t >= t0 && t - 100 <= t1) out.push({ t, level: r.levels[i], pcm: all.slice(i * per, (i + 1) * per) }); });
+            c.continue();
+          };
+          rq.onerror = () => res(out);
+        } catch (e) { res(out); }
+      });
+    }
+    async _chunks(t0, t1) {
+      const m = this.mem.chunks;
+      if (m.length && m[0].t <= t0) return this.mem.slice(t0, t1);
+      const disk = await this._chunksFromDisk(t0, t1);
+      const seen = new Set(disk.map((c) => c.t));
+      for (const c of this.mem.slice(t0, t1)) if (!seen.has(c.t)) disk.push(c);
+      return disk.sort((a, b) => a.t - b.t);
+    }
+    async hasSpeech(t0, t1, minMs = 500) {
+      return (await this._chunks(t0, t1)).filter((c) => c.level > 0.015).length * 100 >= minMs;
+    }
+    async wav(t0, t1) {
+      const tmp = new AudioStore(Infinity);
+      tmp.chunks = await this._chunks(t0, t1);
+      return tmp.wav(t0, t1);
+    }
+    /** Delete everything (memory and phone storage). */
+    async clear() {
+      this.mem.clear(); this.batch = []; this.firstT = 0;
+      await this.ready;
+      if (!this.db) return;
+      await new Promise((res) => {
+        try { const tx = this.db.transaction('b', 'readwrite'); tx.objectStore('b').clear(); tx.oncomplete = res; tx.onerror = res; }
+        catch (e) { res(); }
+      });
+    }
+    async count() {
+      await this.ready; if (!this.db) return 0;
+      return new Promise((res) => { try { const rq = this.db.transaction('b').objectStore('b').count(); rq.onsuccess = () => res(rq.result); rq.onerror = () => res(0); } catch (e) { res(0); } });
+    }
+  }
+  global.Ezhuthu.TempAudio = TempAudio;
 })(typeof window !== 'undefined' ? window : globalThis);
