@@ -1,0 +1,346 @@
+// Ezhuthu UI: live Malayalam transcript, split screen, sessions, save to .docx / .txt.
+(function () {
+  'use strict';
+  const VERSION = '1.0.0';
+  const $ = (id) => document.getElementById(id);
+  const LS = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+  };
+  const K = { key: 'ez_key', manglish: 'ez_manglish', times: 'ez_times', fs: 'ez_fs', vocab: 'ez_vocab', sessions: 'ez_sessions', current: 'ez_current' };
+
+  const historyEl = $('history'), liveEl = $('live'), statusEl = $('status'), jumpBtn = $('jump');
+  const startBtn = $('startBtn');
+
+  // ---------- settings ----------
+  const settings = {
+    key: LS.get(K.key, ''),
+    manglish: LS.get(K.manglish, '0') === '1',
+    times: LS.get(K.times, '1') === '1',
+    fs: Number(LS.get(K.fs, '30')) || 30,
+    vocab: LS.get(K.vocab, ''),
+  };
+  function applySettings() {
+    document.documentElement.style.setProperty('--fs', settings.fs + 'px');
+    document.documentElement.style.setProperty('--hs', Math.max(15, Math.round(settings.fs * 0.55)) + 'px');
+    renderHistory();
+  }
+
+  // ---------- session state ----------
+  function newSession() { return { id: Date.now(), started: Date.now(), ended: null, lines: [] }; }
+  let session = (() => { try { const s = JSON.parse(LS.get(K.current, 'null')); if (s && Array.isArray(s.lines)) return s; } catch (e) {} return newSession(); })();
+  let saveTimer = null;
+  function persistCurrent() { clearTimeout(saveTimer); saveTimer = setTimeout(() => LS.set(K.current, JSON.stringify(session)), 300); }
+  function loadSessions() { try { const a = JSON.parse(LS.get(K.sessions, '[]')); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
+  function storeSessions(a) { LS.set(K.sessions, JSON.stringify(a.slice(0, 5))); }
+
+  // ---------- segmenter ----------
+  let pending = '', interim = '', utterStart = 0, commitTimer = null;
+  const recent = []; // last committed sentences for the live area
+  const SENT_END = /[.?!।॥]["')\]]?$/;
+
+  function join(a, b) {
+    if (!a) return b.replace(/^\s+/, '');
+    if (!b) return a;
+    if (/\s$/.test(a) || /^\s/.test(b) || /^[.,?!:;)\]।]/.test(b)) return a + b;
+    return a + ' ' + b;
+  }
+  const norm = (s) => s.replace(/\s+/g, ' ').trim();
+
+  function splitSentences(text) {
+    const parts = norm(text).split(/(?<=[.?!।॥])\s+(?=\S)/);
+    return parts.map((p) => p.trim()).filter(Boolean);
+  }
+
+  function fmtTime(ms) {
+    const d = new Date(ms);
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  }
+
+  function onInterim(t) {
+    if (!t) return;
+    if (!utterStart) utterStart = Date.now();
+    interim = t;
+    renderLive();
+  }
+
+  function onFinal(t) {
+    if (!t || !t.trim()) return;
+    if (!utterStart) utterStart = Date.now();
+    pending = join(pending, t);
+    interim = '';
+    clearTimeout(commitTimer);
+    commitTimer = setTimeout(commit, SENT_END.test(pending.trim()) ? 500 : 1600);
+    renderLive();
+  }
+
+  function commit() {
+    clearTimeout(commitTimer);
+    const text = pending.trim();
+    if (!text) { utterStart = 0; return; }
+    const time = utterStart || Date.now();
+    for (const s of splitSentences(text)) {
+      const line = { t: time, text: s };
+      session.lines.push(line);
+      recent.push(s);
+      appendHistoryLine(line);
+    }
+    while (recent.length > 3) recent.shift();
+    pending = '';
+    utterStart = interim ? Date.now() : 0;
+    persistCurrent();
+    renderLive();
+  }
+
+  // ---------- rendering ----------
+  let followLive = true;
+  historyEl.addEventListener('scroll', () => {
+    const atBottom = historyEl.scrollHeight - historyEl.scrollTop - historyEl.clientHeight < 40;
+    followLive = atBottom;
+    jumpBtn.style.display = atBottom ? 'none' : 'block';
+  });
+  jumpBtn.onclick = () => { followLive = true; historyEl.scrollTop = historyEl.scrollHeight; jumpBtn.style.display = 'none'; };
+
+  function lineEl(l) {
+    const p = document.createElement('p');
+    p.className = 'line';
+    if (settings.times) { const t = document.createElement('span'); t.className = 't'; t.textContent = fmtTime(l.t); p.appendChild(t); }
+    p.appendChild(document.createTextNode(l.text));
+    return p;
+  }
+  function renderHistory() {
+    historyEl.innerHTML = '';
+    if (!session.lines.length) {
+      historyEl.innerHTML = '<div class="empty">Tap START and speak Malayalam. The full transcript builds up here with times.</div>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    session.lines.forEach((l) => frag.appendChild(lineEl(l)));
+    historyEl.appendChild(frag);
+    historyEl.scrollTop = historyEl.scrollHeight;
+  }
+  function appendHistoryLine(l) {
+    const empty = historyEl.querySelector('.empty');
+    if (empty) empty.remove();
+    historyEl.appendChild(lineEl(l));
+    if (followLive) historyEl.scrollTop = historyEl.scrollHeight;
+  }
+  function currentText() {
+    if (!interim) return pending;
+    if (pending && norm(interim).startsWith(norm(pending))) return interim; // interim already includes it
+    return join(pending, interim);
+  }
+  function renderLive() {
+    liveEl.innerHTML = '';
+    const cur = currentText().trim();
+    const keep = cur ? recent.slice(-2) : recent.slice(-3);
+    for (const s of keep) { const d = document.createElement('div'); d.className = 'done'; d.textContent = s; liveEl.appendChild(d); }
+    if (cur) { const d = document.createElement('div'); d.className = 'interim'; d.textContent = cur; liveEl.appendChild(d); }
+  }
+
+  let toastTimer = null;
+  function toast(msg, ms = 2600) {
+    const t = $('toast'); t.textContent = msg; t.style.display = 'block';
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.style.display = 'none'), ms);
+  }
+  function setStatus(kind, msg) {
+    statusEl.textContent = msg;
+    statusEl.className = kind === 'error' ? 'err' : kind === 'live' ? 'live' : '';
+  }
+
+  // ---------- start / pause ----------
+  let mic = null, lt = null, listening = false;
+
+  async function start() {
+    if (!settings.key) { toast('Paste your Google key in ☰ Settings first'); openSheet('menuSheet'); return; }
+    listening = true;
+    startBtn.textContent = 'PAUSE';
+    if (!session.lines.length) session.started = Date.now();
+    const vocab = settings.vocab.split(/\n|,/).map((s) => s.trim()).filter(Boolean);
+    lt = new Ezhuthu.LiveTranscriber({
+      key: settings.key.trim(),
+      languageCodes: settings.manglish ? ['ml-IN', 'en-IN'] : ['ml-IN'],
+      vocab,
+      onInterim, onFinal, onTurnEnd: commit,
+      onStatus: setStatus,
+      onFatal: () => { if (listening) pause(true); },
+    });
+    lt.start();
+    mic = new Ezhuthu.Mic((b64) => lt && lt.sendAudio(b64));
+    try {
+      await mic.start();
+    } catch (e) {
+      setStatus('error', 'Microphone blocked');
+      toast('Allow the microphone for Ezhuthu, then tap START again.', 4000);
+      pause(true);
+    }
+  }
+
+  function pause(keepStatus) {
+    listening = false;
+    startBtn.textContent = 'START';
+    if (mic) { mic.stop(); mic = null; }
+    if (lt) { const l = lt; lt = null; l.stop(); }
+    setTimeout(commit, 2600); // let the last words arrive
+    if (!keepStatus) setStatus('', 'Paused');
+  }
+
+  startBtn.onclick = () => (listening ? pause() : start());
+
+  // ---------- clear / sessions ----------
+  function archiveCurrent() {
+    commit();
+    if (!session.lines.length) return false;
+    session.ended = Date.now();
+    const all = loadSessions();
+    all.unshift(session);
+    storeSessions(all);
+    return true;
+  }
+
+  $('clearBtn').onclick = () => {
+    const saved = archiveCurrent();
+    session = newSession();
+    recent.length = 0; pending = ''; interim = ''; utterStart = 0;
+    LS.set(K.current, JSON.stringify(session));
+    renderHistory(); renderLive();
+    toast(saved ? 'Cleared. The old transcript is kept in ☰ Last 5 sessions.' : 'Cleared');
+  };
+
+  function sessionLabel(s) {
+    const d = new Date(s.started);
+    return d.toLocaleDateString([], { day: '2-digit', month: 'short', year: 'numeric' }) + ' ' + fmtTime(s.started).slice(0, 5) +
+      ' · ' + s.lines.length + ' lines';
+  }
+
+  function renderSessions() {
+    const box = $('sessions'); box.innerHTML = '';
+    const all = loadSessions();
+    if (!all.length) { box.innerHTML = '<div class="hint">No saved sessions yet. CLEAR keeps the transcript here.</div>'; return; }
+    all.forEach((s, i) => {
+      const d = document.createElement('div'); d.className = 'sess';
+      d.innerHTML = '<div class="meta"></div><div class="prev"></div><div class="btns"><button data-a="docx">.docx</button><button data-a="txt">.txt</button><button data-a="open">Open</button><button data-a="del">Delete</button></div>';
+      d.querySelector('.meta').textContent = sessionLabel(s);
+      d.querySelector('.prev').textContent = s.lines.slice(0, 3).map((l) => l.text).join(' ');
+      d.querySelectorAll('button').forEach((b) => (b.onclick = () => {
+        const a = b.dataset.a;
+        if (a === 'docx' || a === 'txt') saveSession(s, a, defaultName(s));
+        else if (a === 'del') { const x = loadSessions(); x.splice(i, 1); storeSessions(x); renderSessions(); }
+        else if (a === 'open') {
+          if (listening) pause();
+          archiveCurrent();
+          const x = loadSessions().filter((y) => y.id !== s.id);
+          storeSessions(x);
+          session = s; recent.length = 0; persistCurrent(); renderHistory(); renderLive(); closeSheets();
+          toast('Session opened. START continues adding to it.');
+        }
+      }));
+      box.appendChild(d);
+    });
+  }
+
+  // ---------- saving ----------
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function defaultName(s) {
+    const d = new Date(s.started || Date.now());
+    return `Ezhuthu_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
+  }
+  function cleanName(n) { return (n || 'Ezhuthu').replace(/[^\p{L}\p{N} ._-]/gu, '').trim() || 'Ezhuthu'; }
+
+  function subtitleFor(s) {
+    const d = new Date(s.started);
+    return 'Malayalam transcript · ' + d.toLocaleDateString([], { weekday: 'short', day: '2-digit', month: 'long', year: 'numeric' }) +
+      ' · started ' + fmtTime(s.started) + ' · ' + s.lines.length + ' lines';
+  }
+
+  function buildTxt(s) {
+    let out = 'Ezhuthu transcript\n' + subtitleFor(s) + '\n\n';
+    for (const l of s.lines) out += (settings.times ? '[' + fmtTime(l.t) + '] ' : '') + l.text + '\n';
+    return out;
+  }
+
+  function bytesToB64(bytes) {
+    let s = ''; const CH = 0x8000;
+    for (let i = 0; i < bytes.length; i += CH) s += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+    return btoa(s);
+  }
+
+  function deliver(name, mime, bytes) {
+    if (window.AndroidBridge && window.AndroidBridge.saveFile) {
+      const r = window.AndroidBridge.saveFile(name, mime, bytesToB64(bytes));
+      toast(r || ('Saved ' + name), 4000);
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    toast('Saved ' + name);
+  }
+
+  function saveSession(s, fmt, baseName) {
+    if (!s.lines.length) { toast('Nothing to save yet'); return; }
+    const base = cleanName(baseName);
+    if (fmt === 'txt') {
+      deliver(base + '.txt', 'text/plain', new TextEncoder().encode('﻿' + buildTxt(s)));
+    } else {
+      const bytes = Docx.buildDocx({
+        title: 'Ezhuthu transcript', subtitle: subtitleFor(s), showTimes: settings.times,
+        lines: s.lines.map((l) => ({ time: fmtTime(l.t), text: l.text })),
+      });
+      deliver(base + '.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', bytes);
+    }
+  }
+
+  $('saveBtn').onclick = () => {
+    commit();
+    $('fileName').value = defaultName(session);
+    $('saveInfo').textContent = session.lines.length ? session.lines.length + ' lines in this transcript.' : 'Nothing transcribed yet.';
+    openSheet('saveSheet');
+  };
+  $('saveDocx').onclick = () => saveSession(session, 'docx', $('fileName').value);
+  $('saveTxt').onclick = () => saveSession(session, 'txt', $('fileName').value);
+  $('shareTxt').onclick = () => {
+    if (!session.lines.length) { toast('Nothing to share yet'); return; }
+    const text = buildTxt(session);
+    if (window.AndroidBridge && window.AndroidBridge.shareText) window.AndroidBridge.shareText(text, cleanName($('fileName').value));
+    else if (navigator.share) navigator.share({ title: 'Ezhuthu transcript', text }).catch(() => {});
+    else { navigator.clipboard && navigator.clipboard.writeText(text); toast('Copied to clipboard'); }
+  };
+
+  // ---------- sheets ----------
+  function openSheet(id) { $(id).classList.add('open'); if (id === 'menuSheet') { renderSessions(); fillSettings(); } }
+  function closeSheets() { document.querySelectorAll('.sheet').forEach((s) => s.classList.remove('open')); }
+  document.querySelectorAll('[data-close]').forEach((b) => (b.onclick = closeSheets));
+  $('menuBtn').onclick = () => openSheet('menuSheet');
+  window.ezBack = () => { const open = document.querySelector('.sheet.open'); if (open) { closeSheets(); return true; } return false; };
+
+  function fillSettings() {
+    $('apiKey').value = settings.key;
+    $('manglish').checked = settings.manglish;
+    $('times').checked = settings.times;
+    $('fs').value = settings.fs; $('fsVal').textContent = settings.fs + 'px';
+    $('vocab').value = settings.vocab;
+    $('ver').textContent = 'Ezhuthu ' + VERSION + ' · engine ' + Ezhuthu.MODELS[0];
+  }
+  $('fs').oninput = () => { $('fsVal').textContent = $('fs').value + 'px'; document.documentElement.style.setProperty('--fs', $('fs').value + 'px'); };
+  $('saveSettings').onclick = () => {
+    settings.key = $('apiKey').value.trim();
+    settings.manglish = $('manglish').checked;
+    settings.times = $('times').checked;
+    settings.fs = Number($('fs').value) || 30;
+    settings.vocab = $('vocab').value;
+    LS.set(K.key, settings.key); LS.set(K.manglish, settings.manglish ? '1' : '0'); LS.set(K.times, settings.times ? '1' : '0');
+    LS.set(K.fs, String(settings.fs)); LS.set(K.vocab, settings.vocab);
+    applySettings(); closeSheets();
+    toast(listening ? 'Saved. Pause and START again to use new settings.' : 'Settings saved');
+  };
+
+  // ---------- boot ----------
+  applySettings();
+  renderLive();
+  if (!settings.key) setStatus('', 'Add key in ☰');
+
+  // test hooks
+  window.__ez = { onInterim, onFinal, commit, get session() { return session; }, buildTxt, saveSession, settings };
+})();

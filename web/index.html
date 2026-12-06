@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="ml">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Ezhuthu</title>
+<style>
+  :root { --g:#39ff7a; --gd:#1f9e4c; --bg:#000; --fs:30px; --hs:17px; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--g);
+    font-family:"Noto Sans Malayalam","Manjari","Nirmala UI",sans-serif; }
+  body { display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:8px; padding:8px 10px; border-bottom:1px solid #0d3; }
+  header .title { font-weight:700; letter-spacing:1px; flex:0 0 auto; white-space:nowrap; }
+  #status { font-size:13px; color:var(--gd); flex:1; text-align:right; line-height:1.3; }
+  #status.err { color:#ff6b6b; }
+  #status.live::before { content:"● "; color:#ff3b3b; }
+  #history { flex:1 1 55%; overflow-y:auto; padding:10px 12px; font-size:var(--hs); line-height:1.6;
+    border-bottom:1px dashed #0a5; }
+  .line { margin:0 0 8px; }
+  .line .t { color:var(--gd); font-size:12px; margin-right:6px; font-family:monospace; }
+  .empty { color:#1c6; opacity:.6; }
+  #live { flex:0 0 auto; min-height:28%; max-height:40%; overflow:hidden; padding:10px 14px;
+    font-size:var(--fs); line-height:1.45; display:flex; flex-direction:column; justify-content:flex-end; }
+  #live .done { opacity:.75; }
+  #live .interim { color:#b6ffd0; }
+  #jump { position:fixed; right:12px; bottom:150px; display:none; }
+  footer { display:flex; gap:8px; padding:8px; border-top:1px solid #0d3; }
+  button { background:#000; color:var(--g); border:1.5px solid var(--g); border-radius:10px;
+    padding:12px 8px; font-size:15px; font-weight:700; flex:1; font-family:inherit; }
+  button.primary { background:var(--g); color:#000; flex:1.6; }
+  button:active { opacity:.6; }
+  .sheet { position:fixed; inset:0; background:rgba(0,0,0,.94); display:none; flex-direction:column;
+    padding:16px; overflow-y:auto; z-index:5; }
+  .sheet.open { display:flex; }
+  .sheet h2 { margin:4px 0 14px; font-size:20px; }
+  .sheet label { display:block; margin:14px 0 6px; font-size:14px; }
+  .sheet input[type=text], .sheet input[type=password], .sheet textarea {
+    width:100%; background:#000; color:var(--g); border:1px solid var(--gd); border-radius:8px;
+    padding:10px; font-size:15px; font-family:inherit; }
+  .sheet textarea { min-height:70px; }
+  .row { display:flex; align-items:center; gap:10px; margin:12px 0; font-size:15px; }
+  .row input[type=checkbox] { width:22px; height:22px; accent-color:var(--g); }
+  .hint { font-size:12px; color:var(--gd); line-height:1.5; }
+  .btns { display:flex; gap:8px; margin-top:18px; }
+  .sess { border:1px solid var(--gd); border-radius:8px; padding:10px; margin-bottom:10px; }
+  .sess .meta { font-size:12px; color:var(--gd); margin-bottom:4px; }
+  .sess .prev { font-size:14px; max-height:3.2em; overflow:hidden; }
+  .sess .btns { margin-top:8px; }
+  .sess button { padding:8px; font-size:13px; }
+  #toast { position:fixed; left:50%; bottom:90px; transform:translateX(-50%); background:var(--g); color:#000;
+    padding:10px 14px; border-radius:10px; font-size:14px; display:none; z-index:9; max-width:90%; text-align:center; }
+</style>
+</head>
+<body>
+<header>
+  <div class="title">EZHUTHU · എഴുത്ത്</div>
+  <div id="status">Ready</div>
+</header>
+
+<div id="history"><div class="empty">Tap START and speak Malayalam. The full transcript builds up here with times.</div></div>
+<div id="live"></div>
+<button id="jump">↓ LIVE</button>
+
+<footer>
+  <button id="startBtn" class="primary">START</button>
+  <button id="clearBtn">CLEAR</button>
+  <button id="saveBtn">SAVE</button>
+  <button id="menuBtn">☰</button>
+</footer>
+
+<!-- Save sheet -->
+<div id="saveSheet" class="sheet">
+  <h2>Save transcript</h2>
+  <div class="hint" id="saveInfo"></div>
+  <label>File name</label>
+  <input type="text" id="fileName">
+  <div class="btns" style="flex-direction:column">
+    <button id="saveDocx">Word document (.docx)</button>
+    <button id="saveTxt">Text file (.txt)</button>
+    <button id="shareTxt">Share text…</button>
+  </div>
+  <div class="hint" style="margin-top:12px">Files go to your phone's Download folder.</div>
+  <div class="btns"><button data-close>Close</button></div>
+</div>
+
+<!-- Menu sheet: sessions + settings -->
+<div id="menuSheet" class="sheet">
+  <h2>Last 5 sessions</h2>
+  <div id="sessions"></div>
+
+  <h2 style="margin-top:22px">Settings</h2>
+  <label>Google AI Studio key</label>
+  <input type="password" id="apiKey" placeholder="Paste your key (AQ.… or AIza…)" autocomplete="off">
+  <div class="hint">The same free key as WhatchuSayin. It stays on this phone.</div>
+
+  <div class="row"><input type="checkbox" id="manglish"><span>Write English words in English letters</span></div>
+  <div class="hint">Off (default): everything is written in Malayalam script only, including English words people mix in.</div>
+
+  <div class="row"><input type="checkbox" id="times"><span>Show times in transcript</span></div>
+
+  <label>Text size (live area): <span id="fsVal"></span></label>
+  <input type="range" id="fs" min="20" max="48" step="1" style="width:100%">
+
+  <label>Names and words to listen for (optional, one per line)</label>
+  <textarea id="vocab" placeholder="e.g. people's names, places, company terms"></textarea>
+  <div class="hint">Helps the engine spell names and technical words correctly.</div>
+
+  <div class="btns"><button id="saveSettings" class="primary">Save settings</button><button data-close>Close</button></div>
+  <div class="hint" style="margin-top:16px" id="ver"></div>
+</div>
+
+<div id="toast"></div>
+
+<script src="docx.js"></script>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
